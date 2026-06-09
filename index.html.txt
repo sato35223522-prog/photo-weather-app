@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <title>写真に撮影時刻と気温を入れるアプリ</title>
+  <script src="https://cdn.jsdelivr.net/npm/exifr/dist/full.umd.js"></script>
+  <style>
+    body {
+      font-family: sans-serif;
+      max-width: 900px;
+      margin: 30px auto;
+      padding: 0 16px;
+    }
+    canvas {
+      max-width: 100%;
+      margin-top: 20px;
+      border: 1px solid #ccc;
+    }
+    button, input {
+      margin-top: 12px;
+      padding: 10px;
+      font-size: 16px;
+    }
+    #status {
+      margin-top: 12px;
+      color: #555;
+    }
+  </style>
+</head>
+<body>
+  <h1>写真に撮影時刻・最高/最低気温を入れる</h1>
+
+  <input type="file" id="fileInput" accept="image/*" />
+  <br />
+  <button id="downloadBtn" disabled>画像をダウンロード</button>
+
+  <p id="status">写真を選択してください。</p>
+  <canvas id="canvas"></canvas>
+
+  <script>
+    const fileInput = document.getElementById("fileInput");
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const statusEl = document.getElementById("status");
+    const downloadBtn = document.getElementById("downloadBtn");
+
+    let outputFileName = "photo_with_text.jpg";
+
+    fileInput.addEventListener("change", async (event) => {
+      const file = event.target.files[0];
+      if (!file) return;
+
+      statusEl.textContent = "写真情報を読み取り中...";
+      downloadBtn.disabled = true;
+
+      try {
+        const exif = await exifr.parse(file, {
+          gps: true,
+          exif: true,
+          tiff: true
+        });
+
+        if (!exif) {
+          throw new Error("EXIF情報が見つかりませんでした。");
+        }
+
+        const date =
+          exif.DateTimeOriginal ||
+          exif.CreateDate ||
+          exif.ModifyDate;
+
+        const latitude = exif.latitude;
+        const longitude = exif.longitude;
+
+        if (!date) {
+          throw new Error("撮影日時を取得できませんでした。");
+        }
+
+        if (!latitude || !longitude) {
+          throw new Error("位置情報を取得できませんでした。iPhoneの位置情報付き写真が必要です。");
+        }
+
+        const dateObj = new Date(date);
+        const dateText = formatTime12(dateObj);
+        const yyyyMmDd = formatDate(dateObj);
+
+        statusEl.textContent = "天気情報を取得中...";
+
+        const weather = await fetchWeather(latitude, longitude, yyyyMmDd);
+
+        const textLines = [
+          `撮影時刻　${dateText}`,
+          `最高気温　${weather.max}℃　最低気温　${weather.min}℃`
+        ];
+
+        await drawImageWithText(file, textLines);
+
+        statusEl.textContent = "完成しました。";
+        downloadBtn.disabled = false;
+
+      } catch (error) {
+        console.error(error);
+        statusEl.textContent = "エラー：" + error.message;
+      }
+    });
+
+    async function fetchWeather(latitude, longitude, date) {
+      const url =
+        "https://archive-api.open-meteo.com/v1/archive" +
+        `?latitude=${latitude}` +
+        `&longitude=${longitude}` +
+        `&start_date=${date}` +
+        `&end_date=${date}` +
+        "&daily=temperature_2m_max,temperature_2m_min" +
+        "&timezone=auto";
+
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error("天気情報の取得に失敗しました。");
+      }
+
+      const data = await response.json();
+
+      const max = data.daily?.temperature_2m_max?.[0];
+      const min = data.daily?.temperature_2m_min?.[0];
+
+      if (max == null || min == null) {
+        throw new Error("気温データが取得できませんでした。");
+      }
+
+      return {
+        max: Math.round(max),
+        min: Math.round(min)
+      };
+    }
+
+    function drawImageWithText(file, lines) {
+      return new Promise((resolve, reject) => {
+        const img = new Image();
+        const reader = new FileReader();
+
+        reader.onload = () => {
+          img.onload = () => {
+            canvas.width = img.width;
+            canvas.height = img.height;
+
+            ctx.drawImage(img, 0, 0);
+
+            const fontSize = Math.max(28, Math.floor(img.width * 0.035));
+            const padding = Math.floor(fontSize * 0.8);
+            const lineHeight = Math.floor(fontSize * 1.35);
+
+            ctx.font = `bold ${fontSize}px sans-serif`;
+            ctx.textBaseline = "bottom";
+
+            const x = padding;
+            const yStart = img.height - padding - lineHeight * (lines.length - 1);
+
+            // 読みやすいように黒い半透明背景
+            const maxTextWidth = Math.max(...lines.map(line => ctx.measureText(line).width));
+            ctx.fillStyle = "rgba(0, 0, 0, 0.55)";
+            ctx.fillRect(
+              x - padding * 0.5,
+              yStart - lineHeight * lines.length + fontSize * 0.2,
+              maxTextWidth + padding,
+              lineHeight * lines.length + padding * 0.4
+            );
+
+            // 白文字
+            ctx.fillStyle = "white";
+            lines.forEach((line, index) => {
+              ctx.fillText(line, x, yStart + lineHeight * index);
+            });
+
+            resolve();
+          };
+
+          img.onerror = reject;
+          img.src = reader.result;
+        };
+
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
+    }
+
+    function formatTime12(date) {
+      let hours = date.getHours();
+      const minutes = String(date.getMinutes()).padStart(2, "0");
+
+      const ampm = hours >= 12 ? "PM" : "AM";
+      hours = hours % 12;
+      if (hours === 0) hours = 12;
+
+      return `${ampm} ${hours}:${minutes}`;
+    }
+
+    function formatDate(date) {
+      const y = date.getFullYear();
+      const m = String(date.getMonth() + 1).padStart(2, "0");
+      const d = String(date.getDate()).padStart(2, "0");
+      return `${y}-${m}-${d}`;
+    }
+
+    downloadBtn.addEventListener("click", () => {
+      const link = document.createElement("a");
+      link.download = outputFileName;
+      link.href = canvas.toDataURL("image/jpeg", 0.92);
+      link.click();
+    });
+  </script>
+</body>
+</html>
